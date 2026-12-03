@@ -1,0 +1,777 @@
+diff --git a/osu.Framework/Graphics/Containers/ForcedRotationContainer.cs b/osu.Framework/Graphics/Containers/ForcedRotationContainer.cs
+new file mode 100644
+index 0000000..7df2fac
+--- /dev/null
++++ b/osu.Framework/Graphics/Containers/ForcedRotationContainer.cs
+@@ -0,0 +1,77 @@
++// Sailfish OS hack: lipstick never rotates client buffers, so the whole scene graph
++// is rotated here instead. Positional input follows through DrawInfo transforms.
++
++using System;
++using osuTK;
++
++namespace osu.Framework.Graphics.Containers
++{
++    internal partial class ForcedRotationContainer : Container
++    {
++        /// <summary>
++        /// Rotation in degrees (0/90/180/270) read from OSU_SCREEN_ROTATION, or 0 if unset/invalid.
++        /// </summary>
++        public static int RequestedRotation
++        {
++            get
++            {
++                if (!int.TryParse(Environment.GetEnvironmentVariable("OSU_SCREEN_ROTATION"), out int r))
++                    return 0;
++
++                r = ((r % 360) + 360) % 360;
++                return r % 90 == 0 ? r : 0;
++            }
++        }
++
++        /// <summary>
++        /// Rotation in degrees (0/90/180/270) used while the window is landscape-shaped, read from
++        /// OSU_SCREEN_ROTATION_LANDSCAPE, or 0 if unset/invalid.
++        /// </summary>
++        public static int RequestedLandscapeRotation => parse("OSU_SCREEN_ROTATION_LANDSCAPE");
++
++        private static int parse(string variable)
++        {
++            if (!int.TryParse(Environment.GetEnvironmentVariable(variable), out int r))
++                return 0;
++
++            r = ((r % 360) + 360) % 360;
++            return r % 90 == 0 ? r : 0;
++        }
++
++        private readonly int rotation;
++        private readonly bool shapeDependent;
++        private readonly int landscapeRotation;
++
++        /// <param name="rotation">Rotation in degrees.</param>
++        /// <param name="shapeDependent">
++        /// 90/270 only: apply <paramref name="rotation"/> only while the window is portrait-shaped. If the
++        /// compositor hands us a landscape-shaped window (it rotates the buffer itself, e.g. lipstick after a
++        /// buffer-transform hint) <paramref name="landscapeRotation"/> is used instead.
++        /// </param>
++        /// <param name="landscapeRotation">0 or 180: rotation used for a landscape-shaped window.</param>
++        public ForcedRotationContainer(int rotation, bool shapeDependent, int landscapeRotation = 0)
++        {
++            Anchor = Anchor.Centre;
++            Origin = Anchor.Centre;
++            this.rotation = rotation;
++            this.shapeDependent = shapeDependent && rotation % 180 != 0;
++            this.landscapeRotation = landscapeRotation % 180 == 0 ? landscapeRotation : 0;
++        }
++
++        protected override void Update()
++        {
++            base.Update();
++
++            Vector2 parentSize = Parent!.ChildSize;
++
++            int effective = shapeDependent && parentSize.X >= parentSize.Y ? landscapeRotation : rotation;
++            Vector2 target = effective % 180 != 0 ? new Vector2(parentSize.Y, parentSize.X) : parentSize;
++
++            if (Rotation != effective)
++                Rotation = effective;
++
++            if (Size != target)
++                Size = target;
++        }
++    }
++}
+diff --git a/osu.Framework/Platform/GameHost.cs b/osu.Framework/Platform/GameHost.cs
+index 967eef9..4e6c9ed 100644
+--- a/osu.Framework/Platform/GameHost.cs
++++ b/osu.Framework/Platform/GameHost.cs
+@@ -1186,7 +1186,7 @@ public void ResetInputHandlers()
+         private void bootstrapSceneGraph(Game game)
+         {
+             var root = game.CreateUserInputManager();
+-            root.Child = new PlatformActionContainer
++            Drawable content = new PlatformActionContainer
+             {
+                 Child = new FrameworkActionContainer
+                 {
+@@ -1198,6 +1198,18 @@ private void bootstrapSceneGraph(Game game)
+                 }
+             };
+ 
++            int forcedRotation = ForcedRotationContainer.RequestedRotation;
++
++            if (forcedRotation != 0)
++            {
++                Logger.Log($"Forcing scene graph rotation of {forcedRotation} degrees (OSU_SCREEN_ROTATION)");
++                // OSU_SCREEN_ROTATION_ALWAYS=1 rotates even when the window is already landscape-shaped.
++                bool always = Environment.GetEnvironmentVariable("OSU_SCREEN_ROTATION_ALWAYS") == "1";
++                content = new ForcedRotationContainer(forcedRotation, !always, ForcedRotationContainer.RequestedLandscapeRotation) { Child = content };
++            }
++
++            root.Child = content;
++
+             Dependencies.Cache(root);
+             Dependencies.CacheAs(game);
+ 
+diff --git a/osu.Framework/Platform/SDL2/SDL2GraphicsSurface.cs b/osu.Framework/Platform/SDL2/SDL2GraphicsSurface.cs
+index c0f5e0b..4d3f134 100644
+--- a/osu.Framework/Platform/SDL2/SDL2GraphicsSurface.cs
++++ b/osu.Framework/Platform/SDL2/SDL2GraphicsSurface.cs
+@@ -38,6 +38,11 @@ public SDL2GraphicsSurface(SDL2Window window, GraphicsSurfaceType surfaceType)
+                     SDL_GL_SetAttribute(SDL_GLattr.SDL_GL_ACCUM_ALPHA_SIZE, 0);
+                     SDL_GL_SetAttribute(SDL_GLattr.SDL_GL_DEPTH_SIZE, 16);
+                     SDL_GL_SetAttribute(SDL_GLattr.SDL_GL_STENCIL_SIZE, 8);
++
++                    // Wayland picks the EGL config at SDL_CreateWindow (before Initialise()),
++                    // so an ES-only EGL (libhybris) needs the ES profile requested here already.
++                    if (useGLES)
++                        SDL_GL_SetAttribute(SDL_GLattr.SDL_GL_CONTEXT_PROFILE_MASK, SDL_GLprofile.SDL_GL_CONTEXT_PROFILE_ES);
+                     break;
+ 
+                 case GraphicsSurfaceType.Vulkan:
+@@ -64,9 +69,11 @@ public Size GetDrawableSize()
+ 
+         #region OpenGL-specific implementation
+ 
++        private static bool useGLES => RuntimeInfo.IsMobile || Environment.GetEnvironmentVariable("OSU_GLES") == "1";
++
+         private void initialiseOpenGL()
+         {
+-            if (RuntimeInfo.IsMobile)
++            if (useGLES)
+             {
+                 SDL_GL_SetAttribute(SDL_GLattr.SDL_GL_CONTEXT_PROFILE_MASK, SDL_GLprofile.SDL_GL_CONTEXT_PROFILE_ES);
+ 
+diff --git a/osu.Framework/Platform/SDL3/EvdevPen.cs b/osu.Framework/Platform/SDL3/EvdevPen.cs
+new file mode 100644
+index 0000000..55f4a3f
+--- /dev/null
++++ b/osu.Framework/Platform/SDL3/EvdevPen.cs
+@@ -0,0 +1,283 @@
++// Sailfish OS hack: lipstick never forwards stylus input to Wayland clients (Qt 5.6's evdevtablet
++// plugin only produces QTabletEvents, which neither lipstick nor QtWayland 5.6 pass on). Sailfish
++// stylus apps work around that by opening the pen's evdev device themselves (`-plugin evdevtablet`).
++// Do the same: read the pen device directly and feed it through SDL3Window's pen events, so it goes
++// through the normal PenHandler like an SDL pen would.
++//
++//   OSU_EVDEV_PEN       unset/"auto": first direct BTN_TOOL_PEN device; "/dev/input/eventN": that device; "0": off
++//   OSU_EVDEV_PEN_MODE  "mouse" (default, hover moves the cursor, touching clicks) or "touch"
++//   OSU_EVDEV_PEN_LANDSCAPE_MAP  "ccw" (default) / "cw": panel->window mapping when the window is
++//                       landscape-shaped (the compositor rotated it), relative to a portrait panel
++
++using System;
++using System.Diagnostics;
++using System.IO;
++using System.Runtime.InteropServices;
++using System.Threading;
++using osu.Framework.Input;
++using osu.Framework.Input.StateChanges;
++using osu.Framework.Logging;
++using osuTK;
++
++namespace osu.Framework.Platform.SDL3
++{
++    internal static unsafe class EvdevPen
++    {
++        private const ushort ev_syn = 0, ev_key = 1, ev_abs = 3;
++        private const ushort abs_x = 0, abs_y = 1;
++        private const ushort btn_tool_pen = 0x140, btn_touch = 0x14a, btn_stylus = 0x14b, btn_stylus2 = 0x14c;
++        private const int input_prop_direct = 1;
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct InputEvent
++        {
++            public long Sec;
++            public long Usec;
++            public ushort Type;
++            public ushort Code;
++            public int Value;
++        }
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct AbsInfo
++        {
++            public int Value, Minimum, Maximum, Fuzz, Flat, Resolution;
++        }
++
++        [DllImport("libc", SetLastError = true)]
++        private static extern int open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
++
++        [DllImport("libc", SetLastError = true)]
++        private static extern nint read(int fd, void* buf, nint count);
++
++        [DllImport("libc", SetLastError = true)]
++        private static extern int ioctl(int fd, ulong request, void* arg);
++
++        private static ulong eviocgabs(ushort axis) => 0x80184540UL + axis; // _IOR('E', 0x40 + axis, struct input_absinfo)
++
++        private static Thread? thread;
++
++        // Qt::ScreenOrientation of lipstick's topmost window, mirrored by lipstick's compositor.qml into
++        // dconf (Desktop.settings.dialog_orientation). 8 = inverted landscape: lipstick then shows our
++        // portrait-shaped window rotated by 180 degrees, which is invisible from the window size.
++        private const string lipstick_orientation_key = "/desktop/lipstick-jolla-home/dialog_orientation";
++        private const int qt_inverted_landscape = 8;
++        private static volatile int lipstickOrientation;
++
++        public static void StartFromEnvironment(SDL3Window window)
++        {
++            string setting = Environment.GetEnvironmentVariable("OSU_EVDEV_PEN") ?? "auto";
++            if (setting == "0" || thread != null)
++                return;
++
++            string? device = setting == "auto" ? findPenDevice() : setting;
++
++            if (device == null)
++                return;
++
++            int fd = open(device, 0 /* O_RDONLY */);
++
++            if (fd < 0)
++            {
++                Logger.Log($"EvdevPen: cannot open {device} (errno {Marshal.GetLastPInvokeError()}); is the user in the input group?");
++                return;
++            }
++
++            AbsInfo ax, ay;
++
++            if (ioctl(fd, eviocgabs(abs_x), &ax) < 0 || ioctl(fd, eviocgabs(abs_y), &ay) < 0 || ax.Maximum <= ax.Minimum || ay.Maximum <= ay.Minimum)
++            {
++                Logger.Log($"EvdevPen: {device} has no usable ABS_X/ABS_Y range");
++                return;
++            }
++
++            bool touchMode = Environment.GetEnvironmentVariable("OSU_EVDEV_PEN_MODE") == "touch";
++            bool ccw = Environment.GetEnvironmentVariable("OSU_EVDEV_PEN_LANDSCAPE_MAP") != "cw";
++
++            Logger.Log($"EvdevPen: using {device} (x {ax.Minimum}..{ax.Maximum}, y {ay.Minimum}..{ay.Maximum}, mode {(touchMode ? "touch" : "mouse")})");
++
++            AbsInfo rangeX = ax, rangeY = ay;
++            thread = new Thread(() => run(window, fd, rangeX, rangeY, touchMode, ccw))
++            {
++                IsBackground = true,
++                Name = "EvdevPen",
++            };
++            thread.Start();
++
++            startOrientationWatch();
++        }
++
++        private static void startOrientationWatch()
++        {
++            if (Environment.GetEnvironmentVariable("OSU_EVDEV_PEN_FOLLOW_LIPSTICK") == "0")
++                return;
++
++            try
++            {
++                lipstickOrientation = parseOrientation(runDconf("read " + lipstick_orientation_key));
++
++                var watch = new Process
++                {
++                    StartInfo = new ProcessStartInfo("dconf", "watch " + lipstick_orientation_key)
++                    {
++                        RedirectStandardOutput = true,
++                        UseShellExecute = false,
++                    },
++                };
++
++                // `dconf watch` prints the key path, then the new value on the next line, for every change.
++                watch.OutputDataReceived += (_, e) =>
++                {
++                    int value = parseOrientation(e.Data);
++                    if (value != 0)
++                        lipstickOrientation = value;
++                };
++
++                watch.Start();
++                watch.BeginOutputReadLine();
++                AppDomain.CurrentDomain.ProcessExit += (_, _) =>
++                {
++                    try { watch.Kill(); }
++                    catch { }
++                };
++            }
++            catch (Exception e)
++            {
++                Logger.Log($"EvdevPen: cannot follow lipstick orientation ({e.Message}); reverse landscape will be mirrored");
++            }
++        }
++
++        private static string runDconf(string args)
++        {
++            using var p = Process.Start(new ProcessStartInfo("dconf", args) { RedirectStandardOutput = true, UseShellExecute = false })!;
++            string output = p.StandardOutput.ReadToEnd();
++            p.WaitForExit(2000);
++            return output;
++        }
++
++        private static int parseOrientation(string? line) => int.TryParse(line?.Trim(), out int v) ? v : 0;
++
++        private static string? findPenDevice()
++        {
++            try
++            {
++                foreach (string dir in Directory.GetDirectories("/sys/class/input", "event*"))
++                {
++                    string dev = Path.Combine(dir, "device");
++                    string key = File.ReadAllText(Path.Combine(dev, "capabilities", "key")).Trim();
++                    string props = File.ReadAllText(Path.Combine(dev, "properties")).Trim();
++
++                    if (hasBit(key, btn_tool_pen) && hasBit(props, input_prop_direct))
++                        return "/dev/input/" + Path.GetFileName(dir);
++                }
++            }
++            catch (Exception e)
++            {
++                Logger.Log($"EvdevPen: device scan failed: {e.Message}");
++            }
++
++            return null;
++        }
++
++        /// <summary>sysfs capability bitmaps: space-separated hex words, most significant word first.</summary>
++        private static bool hasBit(string bitmap, int bit)
++        {
++            string[] words = bitmap.Split(' ', StringSplitOptions.RemoveEmptyEntries);
++            int bitsPerWord = IntPtr.Size * 8;
++            int index = words.Length - 1 - bit / bitsPerWord;
++            if (index < 0)
++                return false;
++
++            ulong word = Convert.ToUInt64(words[index], 16);
++            return (word & (1UL << (bit % bitsPerWord))) != 0;
++        }
++
++        private static void run(SDL3Window window, int fd, AbsInfo ax, AbsInfo ay, bool touchMode, bool ccw)
++        {
++            var deviceType = touchMode ? TabletPenDeviceType.Direct : TabletPenDeviceType.Indirect;
++
++            int rawX = ax.Minimum, rawY = ay.Minimum;
++            bool inRange = false, touching = false;
++            bool moved = false, touchChanged = false;
++            InputEvent ev;
++
++            while (true)
++            {
++                nint n = read(fd, &ev, sizeof(InputEvent));
++
++                if (n != sizeof(InputEvent))
++                {
++                    if (n < 0 && Marshal.GetLastPInvokeError() == 4 /* EINTR */)
++                        continue;
++
++                    Logger.Log("EvdevPen: read failed, stopping");
++                    return;
++                }
++
++                switch (ev.Type)
++                {
++                    case ev_abs when ev.Code == abs_x:
++                        rawX = ev.Value;
++                        moved = true;
++                        break;
++
++                    case ev_abs when ev.Code == abs_y:
++                        rawY = ev.Value;
++                        moved = true;
++                        break;
++
++                    case ev_key when ev.Code == btn_tool_pen:
++                        inRange = ev.Value != 0;
++                        break;
++
++                    case ev_key when ev.Code == btn_touch:
++                        touching = ev.Value != 0;
++                        touchChanged = true;
++                        break;
++
++                    case ev_key when ev.Code == btn_stylus || ev.Code == btn_stylus2:
++                        window.RaisePenButton(ev.Code == btn_stylus ? TabletPenButton.Primary : TabletPenButton.Secondary, ev.Value != 0);
++                        break;
++
++                    case ev_syn when ev.Code == 0: // SYN_REPORT
++                        if (!moved && !touchChanged)
++                            break;
++
++                        Vector2 pos = map(window, rawX, rawY, ax, ay, ccw);
++
++                        if (moved && (inRange || touching))
++                            window.RaisePenMove(deviceType, pos, touching);
++                        if (touchChanged)
++                            window.RaisePenTouch(deviceType, touching, pos);
++
++                        moved = touchChanged = false;
++                        break;
++                }
++            }
++        }
++
++        /// <summary>
++        /// Maps raw panel coordinates (portrait-native panel) to window pixel coordinates.
++        /// </summary>
++        private static Vector2 map(SDL3Window window, int rawX, int rawY, AbsInfo ax, AbsInfo ay, bool ccw)
++        {
++            float nx = Math.Clamp((rawX - ax.Minimum) / (float)(ax.Maximum - ax.Minimum), 0, 1);
++            float ny = Math.Clamp((rawY - ay.Minimum) / (float)(ay.Maximum - ay.Minimum), 0, 1);
++
++            var size = window.ClientSize;
++            float w = size.Width, h = size.Height;
++
++            if (w <= h)
++            {
++                return lipstickOrientation == qt_inverted_landscape
++                    ? new Vector2((1 - nx) * w, (1 - ny) * h)
++                    : new Vector2(nx * w, ny * h);
++            }
++
++            // landscape-shaped window on a portrait panel: the compositor rotated the window by 90 degrees
++            return ccw
++                ? new Vector2((1 - ny) * w, nx * h)
++                : new Vector2(ny * w, (1 - nx) * h);
++        }
++    }
++}
+diff --git a/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs b/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs
+index 50c1382..f078a8c 100644
+--- a/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs
++++ b/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs
+@@ -39,6 +39,11 @@ public SDL3GraphicsSurface(SDL3Window window, GraphicsSurfaceType surfaceType)
+                     SDL_GL_SetAttribute(SDL_GLAttr.SDL_GL_ACCUM_ALPHA_SIZE, 0).ThrowIfFailed();
+                     SDL_GL_SetAttribute(SDL_GLAttr.SDL_GL_DEPTH_SIZE, 16).ThrowIfFailed();
+                     SDL_GL_SetAttribute(SDL_GLAttr.SDL_GL_STENCIL_SIZE, 8).ThrowIfFailed();
++
++                    // Wayland picks the EGL config at SDL_CreateWindow (before Initialise()),
++                    // so an ES-only EGL (libhybris) needs the ES profile requested here already.
++                    if (useGLES)
++                        SDL_GL_SetAttribute(SDL_GLAttr.SDL_GL_CONTEXT_PROFILE_MASK, (int)SDL_GLProfile.SDL_GL_CONTEXT_PROFILE_ES).ThrowIfFailed();
+                     break;
+ 
+                 case GraphicsSurfaceType.Vulkan:
+@@ -66,9 +71,11 @@ public Size GetDrawableSize()
+ 
+         #region OpenGL-specific implementation
+ 
++        private static bool useGLES => RuntimeInfo.IsMobile || Environment.GetEnvironmentVariable("OSU_GLES") == "1";
++
+         private void initialiseOpenGL()
+         {
+-            if (RuntimeInfo.IsMobile)
++            if (useGLES)
+             {
+                 SDL_GL_SetAttribute(SDL_GLAttr.SDL_GL_CONTEXT_PROFILE_MASK, (int)SDL_GLProfile.SDL_GL_CONTEXT_PROFILE_ES).ThrowIfFailed();
+ 
+diff --git a/osu.Framework/Platform/SDL3/SDL3Window.Input.cs b/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
+index 86cd549..d56bb77 100644
+--- a/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
++++ b/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
+@@ -778,6 +778,11 @@ private void updateConfineMode()
+         /// </summary>
+         public event Action<TabletPenButton, bool>? PenButton;
+ 
++        // Used by EvdevPen (Sailfish OS stylus read straight from evdev).
++        internal void RaisePenMove(TabletPenDeviceType deviceType, Vector2 position, bool pressed) => PenMove?.Invoke(deviceType, position, pressed);
++        internal void RaisePenTouch(TabletPenDeviceType deviceType, bool pressed, Vector2 position) => PenTouch?.Invoke(deviceType, pressed, position);
++        internal void RaisePenButton(TabletPenButton button, bool pressed) => PenButton?.Invoke(button, pressed);
++
+         #endregion
+     }
+ }
+diff --git a/osu.Framework/Platform/SDL3/SDL3Window.cs b/osu.Framework/Platform/SDL3/SDL3Window.cs
+index 9da9690..ddb55c3 100644
+--- a/osu.Framework/Platform/SDL3/SDL3Window.cs
++++ b/osu.Framework/Platform/SDL3/SDL3Window.cs
+@@ -243,6 +243,12 @@ public virtual void Create()
+ 
+             graphicsSurface.Initialise();
+ 
++            if (IsWayland)
++                WaylandBufferTransform.ApplyFromEnvironment(DisplayHandle, WindowHandle);
++
++            if (RuntimeInfo.OS == RuntimeInfo.Platform.Linux)
++                EvdevPen.StartFromEnvironment(this);
++
+             initialiseWindowingAfterCreation();
+             Exists = true;
+         }
+diff --git a/osu.Framework/Platform/SDL3/WaylandBufferTransform.cs b/osu.Framework/Platform/SDL3/WaylandBufferTransform.cs
+new file mode 100644
+index 0000000..305d36c
+--- /dev/null
++++ b/osu.Framework/Platform/SDL3/WaylandBufferTransform.cs
+@@ -0,0 +1,276 @@
++// Sailfish OS hack: tell lipstick (QtWayland compositor) which orientation the window is in, the
++// same way Qt's own Wayland client does it for Silica apps:
++//   1. qt_extended_surface.set_content_orientation_mask(<allowed orientations>)
++//   2. wl_surface.set_buffer_transform(<transform>) + commit
++// lipstick then gives the window a landscape configure, rotates the buffer and the touch input,
++// and should lay out the system UI (status area, edge gestures) for that orientation.
++// SDL3 does neither (it doesn't even bind qt_surface_extension), so do it ourselves.
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
++using osu.Framework.Logging;
++
++namespace osu.Framework.Platform.SDL3
++{
++    internal static unsafe class WaylandBufferTransform
++    {
++        private const string lib = "libwayland-client.so.0";
++
++        // wl_surface request opcodes: destroy 0, attach 1, damage 2, frame 3, set_opaque_region 4,
++        // set_input_region 5, commit 6, set_buffer_transform 7 (since v2)
++        private const uint wl_surface_commit = 6;
++        private const uint wl_surface_set_buffer_transform = 7;
++        private const uint wl_display_get_registry = 1;
++        private const uint wl_registry_bind = 0;
++
++        // qt_surface_extension v1: get_extended_surface(new_id qt_extended_surface, object wl_surface)
++        // qt_extended_surface v1: update_generic_property 0, set_content_orientation_mask 1, set_window_flags 2, raise 3, lower 4
++        private const uint qt_surface_extension_get_extended_surface = 0;
++        private const uint qt_extended_surface_set_content_orientation_mask = 1;
++        private const uint qt_extended_surface_set_window_flags = 2;
++
++        [DllImport(lib)]
++        private static extern uint wl_proxy_get_version(IntPtr proxy);
++
++        [DllImport(lib)]
++        private static extern IntPtr wl_display_create_queue(IntPtr display);
++
++        [DllImport(lib)]
++        private static extern IntPtr wl_proxy_create_wrapper(IntPtr proxy);
++
++        [DllImport(lib)]
++        private static extern void wl_proxy_set_queue(IntPtr proxy, IntPtr queue);
++
++        [DllImport(lib)]
++        private static extern int wl_display_roundtrip_queue(IntPtr display, IntPtr queue);
++
++        [DllImport(lib)]
++        private static extern int wl_proxy_add_listener(IntPtr proxy, IntPtr implementation, IntPtr data);
++
++        // wl_proxy_marshal_flags is variadic in C; on Linux AArch64/x86-64 variadic integer/pointer args
++        // are passed exactly like fixed ones, so fixed-signature overloads are fine.
++        [DllImport(lib, EntryPoint = "wl_proxy_marshal_flags")]
++        private static extern IntPtr marshal(IntPtr proxy, uint opcode, IntPtr iface, uint version, uint flags);
++
++        [DllImport(lib, EntryPoint = "wl_proxy_marshal_flags")]
++        private static extern IntPtr marshal(IntPtr proxy, uint opcode, IntPtr iface, uint version, uint flags, int arg);
++
++        [DllImport(lib, EntryPoint = "wl_proxy_marshal_flags")]
++        private static extern IntPtr marshal(IntPtr proxy, uint opcode, IntPtr iface, uint version, uint flags, IntPtr newId);
++
++        [DllImport(lib, EntryPoint = "wl_proxy_marshal_flags")]
++        private static extern IntPtr marshal(IntPtr proxy, uint opcode, IntPtr iface, uint version, uint flags, IntPtr newId, IntPtr obj);
++
++        [DllImport(lib, EntryPoint = "wl_proxy_marshal_flags")]
++        private static extern IntPtr marshalBind(IntPtr proxy, uint opcode, IntPtr iface, uint version, uint flags,
++                                                 uint name, IntPtr ifaceName, uint bindVersion, IntPtr newId);
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct WlMessage
++        {
++            public IntPtr Name;
++            public IntPtr Signature;
++            public IntPtr Types;
++        }
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct WlInterface
++        {
++            public IntPtr Name;
++            public int Version;
++            public int MethodCount;
++            public IntPtr Methods;
++            public int EventCount;
++            public IntPtr Events;
++        }
++
++        private static IntPtr qtSurfaceExtensionInterface;
++        private static IntPtr qtExtendedSurfaceInterface;
++
++        // registry scan result (written from the registry listener)
++        private static uint qtSurfaceExtensionName;
++        private static uint qtSurfaceExtensionVersion;
++
++        private static IntPtr registryListener;
++        private static IntPtr extendedSurface; // kept alive for the lifetime of the window
++
++        /// <summary>
++        /// Applies OSU_WAYLAND_BUFFER_TRANSFORM (a wl_output_transform value: 0 normal, 1 = 90, 2 = 180, 3 = 270)
++        /// to the given wl_surface, if set, and reports the matching content orientation to the compositor.
++        /// </summary>
++        public static void ApplyFromEnvironment(IntPtr wlDisplay, IntPtr wlSurface)
++        {
++            if (!int.TryParse(Environment.GetEnvironmentVariable("OSU_WAYLAND_BUFFER_TRANSFORM"), out int transform) || transform < 0 || transform > 3)
++                return;
++
++            if (wlSurface == IntPtr.Zero)
++            {
++                Logger.Log("OSU_WAYLAND_BUFFER_TRANSFORM set but no Wayland surface is available");
++                return;
++            }
++
++            try
++            {
++                if (wlDisplay != IntPtr.Zero)
++                    setContentOrientationMask(wlDisplay, wlSurface, orientationMaskFor(transform));
++
++                uint version = wl_proxy_get_version(wlSurface);
++
++                if (version < 2)
++                {
++                    Logger.Log($"wl_surface v{version} has no set_buffer_transform, not applying OSU_WAYLAND_BUFFER_TRANSFORM");
++                    return;
++                }
++
++                marshal(wlSurface, wl_surface_set_buffer_transform, IntPtr.Zero, version, 0, transform);
++                marshal(wlSurface, wl_surface_commit, IntPtr.Zero, version, 0);
++                Logger.Log($"Set wl_surface buffer transform to {transform} (OSU_WAYLAND_BUFFER_TRANSFORM)");
++            }
++            catch (Exception e)
++            {
++                Logger.Log($"Failed to set Wayland orientation: {e}");
++            }
++        }
++
++        /// <summary>
++        /// qt_extended_surface orientation bits (Qt::ScreenOrientation): portrait 1, landscape 2,
++        /// inverted portrait 4, inverted landscape 8. Mapping follows QWaylandWindow::handleContentOrientationChange
++        /// on a portrait-primary screen: landscape = 270, inverted landscape = 90, inverted portrait = 180.
++        /// </summary>
++        private static int orientationMaskFor(int transform) => transform switch
++        {
++            // landscape content: allow both landscape directions, lipstick flips 180 degrees as needed
++            1 or 3 => 2 | 8,
++            2 => 4,
++            _ => 1,
++        };
++
++        private static void setContentOrientationMask(IntPtr display, IntPtr surface, int mask)
++        {
++            ensureInterfaces();
++
++            IntPtr queue = wl_display_create_queue(display);
++            IntPtr wrapper = wl_proxy_create_wrapper(display);
++            wl_proxy_set_queue(wrapper, queue);
++
++            IntPtr registryInterface = NativeLibrary.GetExport(NativeLibrary.Load(lib), "wl_registry_interface");
++            IntPtr registry = marshal(wrapper, wl_display_get_registry, registryInterface, wl_proxy_get_version(wrapper), 0, IntPtr.Zero);
++
++            if (registryListener == IntPtr.Zero)
++            {
++                registryListener = Marshal.AllocHGlobal(2 * IntPtr.Size);
++                ((IntPtr*)registryListener)[0] = (IntPtr)(delegate* unmanaged<IntPtr, IntPtr, uint, IntPtr, uint, void>)&onGlobal;
++                ((IntPtr*)registryListener)[1] = (IntPtr)(delegate* unmanaged<IntPtr, IntPtr, uint, void>)&onGlobalRemove;
++            }
++
++            qtSurfaceExtensionName = 0;
++            wl_proxy_add_listener(registry, registryListener, IntPtr.Zero);
++            wl_display_roundtrip_queue(display, queue);
++
++            if (qtSurfaceExtensionName == 0)
++            {
++                Logger.Log("Compositor has no qt_surface_extension, not setting content orientation mask");
++                return;
++            }
++
++            IntPtr ifaceName = ((WlInterface*)qtSurfaceExtensionInterface)->Name;
++            IntPtr extension = marshalBind(registry, wl_registry_bind, qtSurfaceExtensionInterface, 1, 0,
++                qtSurfaceExtensionName, ifaceName, 1, IntPtr.Zero);
++
++            extendedSurface = marshal(extension, qt_surface_extension_get_extended_surface, qtExtendedSurfaceInterface,
++                wl_proxy_get_version(extension), 0, IntPtr.Zero, surface);
++
++            uint v = wl_proxy_get_version(extendedSurface);
++            marshal(extendedSurface, qt_extended_surface_set_content_orientation_mask, IntPtr.Zero, v, 0, mask);
++            marshal(extendedSurface, qt_extended_surface_set_window_flags, IntPtr.Zero, v, 0, 0);
++            wl_display_roundtrip_queue(display, queue);
++
++            Logger.Log($"Set qt_extended_surface content orientation mask to {mask}");
++        }
++
++        [UnmanagedCallersOnly]
++        private static void onGlobal(IntPtr data, IntPtr registry, uint name, IntPtr iface, uint version)
++        {
++            if (Marshal.PtrToStringUTF8(iface) == "qt_surface_extension")
++            {
++                qtSurfaceExtensionName = name;
++                qtSurfaceExtensionVersion = version;
++            }
++        }
++
++        [UnmanagedCallersOnly]
++        private static void onGlobalRemove(IntPtr data, IntPtr registry, uint name)
++        {
++        }
++
++        private static IntPtr str(string s) => Marshal.StringToCoTaskMemUTF8(s);
++
++        private static IntPtr messages(params (string name, string signature, IntPtr types)[] list)
++        {
++            IntPtr mem = Marshal.AllocHGlobal(Unsafe.SizeOf<WlMessage>() * Math.Max(1, list.Length));
++
++            for (int i = 0; i < list.Length; i++)
++            {
++                ((WlMessage*)mem)[i] = new WlMessage
++                {
++                    Name = str(list[i].name),
++                    Signature = str(list[i].signature),
++                    Types = list[i].types,
++                };
++            }
++
++            return mem;
++        }
++
++        private static IntPtr types(params IntPtr[] list)
++        {
++            IntPtr mem = Marshal.AllocHGlobal(IntPtr.Size * Math.Max(1, list.Length));
++            for (int i = 0; i < list.Length; i++)
++                ((IntPtr*)mem)[i] = list[i];
++            return mem;
++        }
++
++        // Hand-built wl_interface descriptions matching QtWayland 5.6's surface-extension.xml (version 1).
++        private static void ensureInterfaces()
++        {
++            if (qtSurfaceExtensionInterface != IntPtr.Zero)
++                return;
++
++            IntPtr wlSurfaceInterface = NativeLibrary.GetExport(NativeLibrary.Load(lib), "wl_surface_interface");
++
++            qtExtendedSurfaceInterface = Marshal.AllocHGlobal(Unsafe.SizeOf<WlInterface>());
++            qtSurfaceExtensionInterface = Marshal.AllocHGlobal(Unsafe.SizeOf<WlInterface>());
++
++            IntPtr none2 = types(IntPtr.Zero, IntPtr.Zero);
++
++            *(WlInterface*)qtExtendedSurfaceInterface = new WlInterface
++            {
++                Name = str("qt_extended_surface"),
++                Version = 1,
++                MethodCount = 5,
++                Methods = messages(
++                    ("update_generic_property", "sa", none2),
++                    ("set_content_orientation_mask", "i", none2),
++                    ("set_window_flags", "i", none2),
++                    ("raise", "", none2),
++                    ("lower", "", none2)),
++                EventCount = 3,
++                Events = messages(
++                    ("onscreen_visibility", "i", none2),
++                    ("set_generic_property", "sa", none2),
++                    ("close", "", none2)),
++            };
++
++            *(WlInterface*)qtSurfaceExtensionInterface = new WlInterface
++            {
++                Name = str("qt_surface_extension"),
++                Version = 1,
++                MethodCount = 1,
++                Methods = messages(("get_extended_surface", "no", types(qtExtendedSurfaceInterface, wlSurfaceInterface))),
++                EventCount = 0,
++                Events = IntPtr.Zero,
++            };
++        }
++    }
++}
